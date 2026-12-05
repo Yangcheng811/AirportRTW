@@ -5,7 +5,10 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "../../include/HAL/RTWAwdlReceive.hpp"
+#include "../../include/HAL/RTWAwdlRadio.hpp"
+#include "../../include/HAL/RTWAwdlPeer.hpp"
 #include "../../include/HAL/RTWAwdlInterfaceState.hpp"
+#include "../../include/AWDL/RTWAwdlTxGate.hpp"
 bool rtw88LinuxSetCountry(struct Rtw88LinuxContext *, const char cc[2]);
 unsigned int rtw88LinuxGetLocale(struct Rtw88LinuxContext *);
 void rtw88LinuxSetAwdlDiscovery(struct Rtw88LinuxContext *, bool);
@@ -35,6 +38,8 @@ struct Rtw88NativePeer {
     uint16_t centerFrequency;
 };
 
+struct Rtw88AwdlPeerPool;
+
 struct Rtw88LinuxContext {
     typedef void (*ReceiveCallback)(void *, const uint8_t *, size_t,
                                     int32_t, uint16_t, bool, bool, uint32_t, bool);
@@ -43,6 +48,15 @@ struct Rtw88LinuxContext {
     void *device;
     void *vif;
     RTWAwdl::InterfaceState awdlInterface;
+    Rtw88AwdlPeerPool *awdlPeers;
+    bool awdlRecovery;
+    bool awdlVisitActive;
+    void *awdlVisitChannel;
+    void *awdlHomeChannel;
+    uint32_t awdlHomeWidth;
+    uint32_t awdlHomeCenterFreq1;
+    uint32_t awdlHomeCenterFreq2;
+    RTWAwdl::TxGate awdlTxGate;
     RTWAwdl::ReceiveRegistration *awdlReceive;
     void *station;
     size_t vifAllocationSize;
@@ -136,12 +150,22 @@ bool rtw88LinuxPowerUp(Rtw88LinuxContext *context);
 bool rtw88LinuxSetMacAddress(Rtw88LinuxContext *context, const uint8_t address[6]);
 void rtw88LinuxPowerDown(Rtw88LinuxContext *context);
 // Serialized hardware lifecycle only; protocol provider must quiesce producers.
+RTWAwdl::RadioState rtw88LinuxAwdlRadioState(const Rtw88LinuxContext *);
+bool rtw88LinuxAwdlChannelAllowed(const Rtw88LinuxContext *, uint16_t);
+RTWAwdl::RadioReservation rtw88LinuxAwdlReserveRadio(Rtw88LinuxContext *, uint16_t, uint32_t);
+int rtw88LinuxAwdlReserve(Rtw88LinuxContext *, uint16_t frequency, unsigned durationMs);
+int rtw88LinuxAwdlRestore(Rtw88LinuxContext *);
+uint32_t rtw88LinuxAwdlPeerCapacity(const Rtw88LinuxContext *);
+RTWAwdl::PeerResult rtw88LinuxAwdlSetPeer(Rtw88LinuxContext *, const uint8_t[6], bool);
+bool rtw88LinuxAwdlQuiesce(Rtw88LinuxContext *);
 bool rtw88LinuxAwdlAddInterface(Rtw88LinuxContext *, const uint8_t mac[6]);
 void rtw88LinuxAwdlRemoveInterface(Rtw88LinuxContext *);
 bool rtw88LinuxAwdlSetReceiver(Rtw88LinuxContext *, OSObject *, RTWAwdl::ReceiveHandler);
 // true transfers a copied frame to the driver; it does not report an RF ACK.
 bool rtw88LinuxAwdlTransmitAction(Rtw88LinuxContext *, const uint8_t *,
                                        size_t, uint16_t expectedFrequency);
+bool rtw88LinuxAwdlTransmitData(Rtw88LinuxContext *, const uint8_t *, size_t,
+                                uint16_t frequency, uint64_t deadlineUs);
 
 
 
