@@ -6,6 +6,8 @@
 #include "Rtw88LinkPolicy.hpp"
 
 #include <IOKit/IOLib.h>
+#include <kern/clock.h>
+#include <mach/mach_time.h>
 #include <AWDL/RTWAwdlRxPolicy.hpp>
 
 extern "C" {
@@ -27,7 +29,18 @@ void rtw88_unregister_vif(void);
 
 #include <AWDL/RTWAwdlLinuxInterface.hpp>
 #include <AWDL/RTWAwdlLinuxActionTx.hpp>
+#include <AWDL/RTWAwdlLinuxDataTx.hpp>
 #include <AWDL/RTWAwdlReceiveRegistration.hpp>
+
+struct Rtw88AwdlPeerPool {
+    struct Entry {
+        void *station;
+        size_t allocationSize;
+        size_t txqAllocationSize;
+        uint8_t address[6];
+        bool added, registered, retiring;
+    } entries[16];
+};
 
 namespace {
 static Rtw88LinuxContext *activeContext;
@@ -412,11 +425,32 @@ void rtw88LinuxDetach(Rtw88PciTransport *transport,
     }
     if (context->probed && transport)
         rtw_pci_remove(transport->linuxDevice());
+    if (context->awdlPeers) {
+        for (auto &entry : context->awdlPeers->entries) {
+            if (entry.station) {
+                auto *sta = static_cast<ieee80211_sta *>(entry.station);
+                for (unsigned tid = 0; tid < 17; ++tid) {
+                    if (sta->txq[tid]) {
+                        IOFree(sta->txq[tid], entry.txqAllocationSize);
+                        sta->txq[tid] = nullptr;
+                    }
+                }
+                IOFree(sta, entry.allocationSize);
+                entry = {};
+            }
+        }
+        IOFree(context->awdlPeers, sizeof(Rtw88AwdlPeerPool));
+        context->awdlPeers = nullptr;
+    }
     if (context->awdlReceive) {
         RTWAwdl::destroyReceiver(*context->awdlReceive);
         IOFree(context->awdlReceive, sizeof(RTWAwdl::ReceiveRegistration));
         context->awdlReceive = nullptr;
     }
+    context->awdlRecovery = false;
+    context->awdlVisitActive = false;
+    context->awdlVisitChannel = nullptr;
+    context->awdlHomeChannel = nullptr;
     context->probed = false;
     context->hardware = nullptr;
     context->device = nullptr;
@@ -489,14 +523,330 @@ bool rtw88LinuxPowerUp(Rtw88LinuxContext *context)
     return true;
 }
 
+static struct ieee80211_channel *awdlFrequencyChannel(ieee80211_hw *hw, uint16_t frequency)
+{
+    if (!hw || !hw->wiphy) return nullptr;
+    for (unsigned band = NL80211_BAND_2GHZ; band <= NL80211_BAND_5GHZ; ++band) {
+        auto *supported = hw->wiphy->bands[band];
+        if (!supported) continue;
+        for (int i = 0; i < supported->n_channels; ++i) {
+            auto *channel = &supported->channels[i];
+            if (channel->center_freq == frequency &&
+                !(channel->flags & (IEEE80211_CHAN_DISABLED | IEEE80211_CHAN_NO_IR |
+                                    IEEE80211_CHAN_RADAR | IEEE80211_CHAN_NO_OFDM)) &&
+                (band != NL80211_BAND_2GHZ || (frequency >= 2412 && frequency <= 2472)))
+                return channel;
+        }
+    }
+    return nullptr;
+}
+
+static struct ieee80211_channel *awdlCurrentChannel(const Rtw88LinuxContext *context)
+{
+    if (!context || !context->hardware) return nullptr;
+    auto *hw = static_cast<ieee80211_hw *>(context->hardware);
+    if (context->awdlVisitActive)
+        return static_cast<ieee80211_channel *>(context->awdlVisitChannel);
+    return hw->conf.chandef.chan;
+}
+
+int rtw88LinuxAwdlReserve(Rtw88LinuxContext *context, uint16_t frequency, unsigned durationMs)
+{
+    (void)durationMs;
+    if (!context) return -EINVAL;
+    if (!context->awdlTxGate.pause()) return -EBUSY;
+    for (unsigned wait = 0; !context->awdlTxGate.drained(); ++wait) {
+        if (wait == 100) {
+            context->awdlTxGate.resume();
+            if (context->txResume) context->txResume(context->nativeOwner);
+            return -EBUSY;
+        }
+        IOSleep(1);
+    }
+    int result = -EBUSY;
+    auto *hw = static_cast<ieee80211_hw *>(context->hardware);
+    {
+        WiphyGuard guard(hw);
+        if (context->started && context->interfaceAdded && !context->scanning && !context->awdlRecovery &&
+            context->awdlInterface.hardwareAdded && context->awdlInterface.registered &&
+            hw && hw->ops && hw->ops->config) {
+            auto *channel = awdlFrequencyChannel(hw, frequency);
+            auto *vif = static_cast<ieee80211_vif *>(context->awdlInterface.vif);
+            if (!channel || !vif) {
+                result = -EINVAL;
+            } else {
+                if (hw->ops->flush)
+                    hw->ops->flush(hw, static_cast<ieee80211_vif *>(context->vif), 0, false);
+                if (!context->awdlVisitActive) {
+                    context->awdlHomeChannel = hw->conf.chandef.chan;
+                    context->awdlHomeWidth = static_cast<uint32_t>(hw->conf.chandef.width);
+                    context->awdlHomeCenterFreq1 = hw->conf.chandef.center_freq1;
+                    context->awdlHomeCenterFreq2 = hw->conf.chandef.center_freq2;
+                }
+                hw->conf.chandef.chan = channel;
+                hw->conf.chandef.width = NL80211_CHAN_WIDTH_20;
+                hw->conf.chandef.center_freq1 = channel->center_freq;
+                hw->conf.chandef.center_freq2 = 0;
+                result = hw->ops->config(hw, 0, IEEE80211_CONF_CHANGE_CHANNEL);
+                if (!result) {
+                    context->awdlVisitActive = true;
+                    context->awdlVisitChannel = channel;
+                    vif->bss_conf.chandef_chan = channel;
+                    vif->bss_conf.chandef_width = NL80211_CHAN_WIDTH_20;
+                } else if (!context->awdlVisitActive) {
+                    hw->conf.chandef.chan = static_cast<ieee80211_channel *>(context->awdlHomeChannel);
+                    hw->conf.chandef.width = static_cast<nl80211_chan_width>(context->awdlHomeWidth);
+                    hw->conf.chandef.center_freq1 = context->awdlHomeCenterFreq1;
+                    hw->conf.chandef.center_freq2 = context->awdlHomeCenterFreq2;
+                }
+            }
+        }
+    }
+    if (result && !context->awdlVisitActive) {
+        context->awdlTxGate.resume();
+        if (context->txResume) context->txResume(context->nativeOwner);
+    }
+    return result;
+}
+
+int rtw88LinuxAwdlRestore(Rtw88LinuxContext *context)
+{
+    if (!context || !context->hardware) return -EINVAL;
+    auto *hw = static_cast<ieee80211_hw *>(context->hardware);
+    int result = 0;
+    {
+        WiphyGuard guard(hw);
+        auto *vif = static_cast<ieee80211_vif *>(context->awdlInterface.vif);
+        if (context->awdlVisitActive) {
+            if (hw->ops && hw->ops->flush && vif)
+                hw->ops->flush(hw, vif, 0, false);
+            if (context->awdlHomeChannel && hw->ops && hw->ops->config) {
+                hw->conf.chandef.chan = static_cast<ieee80211_channel *>(context->awdlHomeChannel);
+                hw->conf.chandef.width = static_cast<nl80211_chan_width>(context->awdlHomeWidth);
+                hw->conf.chandef.center_freq1 = context->awdlHomeCenterFreq1;
+                hw->conf.chandef.center_freq2 = context->awdlHomeCenterFreq2;
+                result = hw->ops->config(hw, 0, IEEE80211_CONF_CHANGE_CHANNEL);
+            }
+            if (!result) {
+                context->awdlVisitActive = false;
+                context->awdlVisitChannel = nullptr;
+                if (vif) {
+                    vif->bss_conf.chandef_chan = hw->conf.chandef.chan;
+                    vif->bss_conf.chandef_width = hw->conf.chandef.width;
+                }
+            }
+        }
+    }
+    if (!result) {
+        context->awdlTxGate.resume();
+        if (context->txResume) context->txResume(context->nativeOwner);
+    }
+    return result;
+}
+
+RTWAwdl::RadioState rtw88LinuxAwdlRadioState(const Rtw88LinuxContext *context)
+{
+    RTWAwdl::RadioState state;
+    if (!context || !context->hardware) return state;
+    auto *hw = static_cast<ieee80211_hw *>(context->hardware);
+    WiphyGuard guard(hw);
+    auto *vif = static_cast<ieee80211_vif *>(context->awdlInterface.vif);
+    state.blockers = 0;
+    if (!context->started) state.blockers |= RTW_AWDL_RADIO_STOPPED;
+    if (!context->interfaceAdded) state.blockers |= RTW_AWDL_RADIO_PRIMARY_MISSING;
+    if (context->scanning) state.blockers |= RTW_AWDL_RADIO_SCANNING;
+    if (context->awdlRecovery) state.blockers |= RTW_AWDL_RADIO_RECOVERY;
+    if (!vif) state.blockers |= RTW_AWDL_RADIO_SECONDARY_MISSING;
+    if (!context->awdlInterface.hardwareAdded) state.blockers |= RTW_AWDL_RADIO_SECONDARY_NOT_ADDED;
+    if (!context->awdlInterface.registered) state.blockers |= RTW_AWDL_RADIO_SECONDARY_NOT_REGISTERED;
+    if (context->awdlTxGate.isPaused()) state.blockers |= RTW_AWDL_RADIO_TX_PAUSED;
+    state.recoveryRequired = context->awdlRecovery || context->awdlTxGate.isPaused();
+    state.ready = context->started && context->interfaceAdded && !context->scanning && !context->awdlRecovery &&
+        context->awdlInterface.hardwareAdded && context->awdlInterface.registered && vif;
+    if (state.ready) {
+        auto *channel = awdlCurrentChannel(context);
+        if (channel) state.frequency = channel->center_freq;
+        else state.blockers |= RTW_AWDL_RADIO_CHANNEL_MISSING;
+    }
+    return state;
+}
+
+bool rtw88LinuxAwdlChannelAllowed(const Rtw88LinuxContext *context, uint16_t frequency)
+{
+    if (!context || !context->hardware) return false;
+    auto *hw = static_cast<ieee80211_hw *>(context->hardware);
+    WiphyGuard guard(hw);
+    return context->started && awdlFrequencyChannel(hw, frequency);
+}
+
+RTWAwdl::RadioReservation rtw88LinuxAwdlReserveRadio(Rtw88LinuxContext *context,
+                                                     uint16_t frequency, uint32_t durationMs)
+{
+    if (!context || !durationMs || durationMs > 100)
+        return RTWAwdl::RadioReservation::Rejected;
+    const int result = rtw88LinuxAwdlReserve(context, frequency, durationMs);
+    if (!result) return RTWAwdl::RadioReservation::Granted;
+    return (context->awdlRecovery || context->awdlTxGate.isPaused())
+        ? RTWAwdl::RadioReservation::RecoveryRequired
+        : RTWAwdl::RadioReservation::Rejected;
+}
+
+uint32_t rtw88LinuxAwdlPeerCapacity(const Rtw88LinuxContext *context)
+{
+    if (!context || !context->hardware) return 0;
+    auto *hw = static_cast<ieee80211_hw *>(context->hardware);
+    WiphyGuard guard(hw);
+    return context->started && !context->awdlRecovery ? 16U : 0U;
+}
+
+static bool releaseAwdlPeer(Rtw88LinuxContext *context, Rtw88AwdlPeerPool::Entry &entry)
+{
+    if (!entry.station) return true;
+    auto *hw = static_cast<ieee80211_hw *>(context->hardware);
+    auto *vif = static_cast<ieee80211_vif *>(context->awdlInterface.vif);
+    auto *sta = static_cast<ieee80211_sta *>(entry.station);
+    entry.retiring = true;
+    if (hw && hw->ops && hw->ops->flush && vif)
+        hw->ops->flush(hw, vif, 0, false);
+    if (entry.registered) {
+        rtw88_remove_sta(sta);
+        entry.registered = false;
+    }
+    if (entry.added && hw && hw->ops && hw->ops->sta_remove && vif) {
+        hw->ops->sta_remove(hw, vif, sta);
+        entry.added = false;
+    }
+    synchronize_rcu();
+    for (unsigned tid = 0; tid < 17; ++tid) {
+        if (sta->txq[tid]) {
+            IOFree(sta->txq[tid], entry.txqAllocationSize);
+            sta->txq[tid] = nullptr;
+        }
+    }
+    IOFree(sta, entry.allocationSize);
+    entry = {};
+    return true;
+}
+
+RTWAwdl::PeerResult rtw88LinuxAwdlSetPeer(Rtw88LinuxContext *context,
+                                          const uint8_t address[6], bool add)
+{
+    using Result = RTWAwdl::PeerResult;
+    if (!context || !address || (address[0] & 1)) return Result::Invalid;
+    uint8_t bits = 0;
+    for (unsigned i = 0; i < 6; ++i) bits |= address[i];
+    if (!bits) return Result::Invalid;
+    auto *hw = static_cast<ieee80211_hw *>(context->hardware);
+    WiphyGuard guard(hw);
+    auto *vif = static_cast<ieee80211_vif *>(context->awdlInterface.vif);
+    auto *primary = static_cast<ieee80211_vif *>(context->vif);
+    if (!hw || !hw->ops || !hw->ops->sta_add || !context->started ||
+        !vif || !context->awdlInterface.hardwareAdded || !context->awdlInterface.registered ||
+        !context->awdlPeers)
+        return Result::NotReady;
+    if (!memcmp(address, vif->addr, 6) || (primary && !memcmp(address, primary->addr, 6)))
+        return Result::Invalid;
+    auto &pool = *context->awdlPeers;
+    Rtw88AwdlPeerPool::Entry *found = nullptr, *empty = nullptr;
+    unsigned occupied = 0;
+    for (auto &entry : pool.entries) {
+        if (entry.station) ++occupied;
+        if (entry.station && !memcmp(entry.address, address, 6)) found = &entry;
+        if (!entry.station && !empty) empty = &entry;
+    }
+    if (!add) {
+        if (!found) return Result::Success;
+        if (releaseAwdlPeer(context, *found)) return Result::Success;
+        context->awdlRecovery = true;
+        return Result::RecoveryRequired;
+    }
+    if (context->awdlRecovery) return Result::RecoveryRequired;
+    if (found)
+        return !found->retiring && found->added && found->registered
+            ? Result::Success : Result::RecoveryRequired;
+    if (context->scanning) return Result::NotReady;
+    if (!empty || occupied >= 16U) return Result::NoResources;
+    if (hw->sta_data_size > SIZE_MAX - sizeof(ieee80211_sta)) return Result::NoMemory;
+    const size_t bytes = sizeof(ieee80211_sta) + hw->sta_data_size;
+    const size_t txqBytes = sizeof(ieee80211_txq) + hw->txq_data_size;
+    auto *sta = static_cast<ieee80211_sta *>(IOMallocZero(bytes));
+    if (!sta) return Result::NoMemory;
+    auto &entry = *empty;
+    entry.station = sta;
+    entry.allocationSize = bytes;
+    entry.txqAllocationSize = txqBytes;
+    memcpy(entry.address, address, 6);
+    for (unsigned tid = 0; tid < 17; ++tid) {
+        sta->txq[tid] = static_cast<ieee80211_txq *>(IOMallocZero(txqBytes));
+        if (!sta->txq[tid]) {
+            releaseAwdlPeer(context, entry);
+            return Result::NoMemory;
+        }
+        sta->txq[tid]->vif = vif;
+        sta->txq[tid]->sta = sta;
+        sta->txq[tid]->tid = tid;
+        static const uint8_t tidToAC[8] = {2, 3, 3, 2, 1, 1, 0, 0};
+        sta->txq[tid]->ac = tid < 16 ? tidToAC[tid & 7] : 2;
+    }
+    memcpy(sta->addr, address, 6);
+    sta->link[0] = &sta->deflink;
+    sta->deflink.sta = sta;
+    memcpy(sta->deflink.addr, address, 6);
+    sta->deflink.supp_rates[NL80211_BAND_2GHZ] = 0xff0;
+    sta->deflink.supp_rates[NL80211_BAND_5GHZ] = 0xff;
+    sta->deflink.rx_nss = 1;
+    sta->deflink.bandwidth = IEEE80211_STA_RX_BW_20;
+    sta->wme = true;
+    int result = hw->ops->sta_add(hw, vif, sta);
+    if (!result) {
+        entry.added = true;
+        entry.registered = rtw88_add_sta(vif, sta);
+        if (!entry.registered) result = -ENOSPC;
+    }
+    if (!result) return Result::Success;
+    releaseAwdlPeer(context, entry);
+    return result == -ENOSPC ? Result::NoResources :
+        (result == -ENOMEM ? Result::NoMemory : Result::HardwareError);
+}
+
+bool rtw88LinuxAwdlQuiesce(Rtw88LinuxContext *context)
+{
+    if (!context) return false;
+    if (context->awdlReceive) RTWAwdl::closeReceiver(*context->awdlReceive);
+    if (!context->awdlInterface.vif) {
+        if (context->awdlPeers)
+            for (const auto &entry : context->awdlPeers->entries)
+                if (entry.station) { context->awdlRecovery = true; return false; }
+        context->awdlRecovery = false;
+        return true;
+    }
+    auto *hw = static_cast<ieee80211_hw *>(context->hardware);
+    if (!context->started || !hw ||
+        (context->awdlTxGate.isPaused() && rtw88LinuxAwdlRestore(context))) {
+        context->awdlRecovery = true;
+        return false;
+    }
+    WiphyGuard guard(hw);
+    if (context->awdlPeers)
+        for (auto &entry : context->awdlPeers->entries)
+            releaseAwdlPeer(context, entry);
+    RTWAwdl::removeLinuxInterface(hw, context->awdlInterface);
+    context->awdlRecovery = false;
+    return true;
+}
+
 bool rtw88LinuxAwdlAddInterface(Rtw88LinuxContext *context,
                                       const uint8_t mac[6])
 {
     if (!context) return false;
     auto *hw = static_cast<ieee80211_hw *>(context->hardware);
     WiphyGuard guard(hw);
-    if (!context->started || !context->interfaceAdded || context->scanning)
+    if (!context->started || !context->interfaceAdded || context->scanning || context->awdlRecovery)
         return false;
+    if (!context->awdlPeers) {
+        context->awdlPeers = static_cast<Rtw88AwdlPeerPool *>(IOMallocZero(sizeof(Rtw88AwdlPeerPool)));
+        if (!context->awdlPeers) return false;
+    }
     auto *primary = static_cast<ieee80211_vif *>(context->vif);
     bool added = primary && context->awdlReceive &&
         RTWAwdl::addLinuxInterface(hw, context->awdlInterface,
@@ -515,12 +865,50 @@ bool rtw88LinuxAwdlTransmitAction(Rtw88LinuxContext *context,
     if (!context) return false;
     auto *hw = static_cast<ieee80211_hw *>(context->hardware);
     WiphyGuard guard(hw);
-    if (!context->started || context->scanning ||
+    if (!context->started || context->scanning || context->awdlRecovery ||
         !context->awdlInterface.hardwareAdded || !context->awdlInterface.registered)
         return false;
-    return RTWAwdl::submitLinuxAction(hw,
-        static_cast<ieee80211_vif *>(context->awdlInterface.vif),
-        frame, length, expectedFrequency) == RTWAwdl::ActionSubmission::Submitted;
+    auto *vif = static_cast<ieee80211_vif *>(context->awdlInterface.vif);
+    auto *channel = awdlCurrentChannel(context);
+    if (!channel || !awdlFrequencyChannel(hw, channel->center_freq)) return false;
+    return RTWAwdl::submitLinuxAction(hw, vif, frame, length, expectedFrequency, channel) ==
+        RTWAwdl::ActionSubmission::Submitted;
+}
+
+static uint64_t awdlDataNowUs()
+{
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return ns / 1000;
+}
+
+bool rtw88LinuxAwdlTransmitData(Rtw88LinuxContext *context, const uint8_t *frame,
+                                size_t length, uint16_t frequency, uint64_t deadlineUs)
+{
+    if (!context || !context->hardware || !frame || length < 26) return false;
+    auto *hw = static_cast<ieee80211_hw *>(context->hardware);
+    WiphyGuard guard(hw);
+    if (!context->started || !context->interfaceAdded || context->scanning || context->awdlRecovery ||
+        !context->awdlInterface.hardwareAdded || !context->awdlInterface.registered ||
+        !context->awdlTxGate.isPaused() || !context->awdlTxGate.drained())
+        return false;
+    auto *vif = static_cast<ieee80211_vif *>(context->awdlInterface.vif);
+    if (!vif || !context->awdlVisitActive) return false;
+    auto *channel = awdlCurrentChannel(context);
+    if (!channel || !awdlFrequencyChannel(hw, channel->center_freq)) return false;
+    ieee80211_sta *peer = nullptr;
+    if (!(frame[4] & 1)) {
+        if (!context->awdlPeers) return false;
+        for (const auto &entry : context->awdlPeers->entries)
+            if (entry.station && entry.added && entry.registered && !entry.retiring &&
+                !memcmp(entry.address, frame + 4, 6)) {
+                peer = static_cast<ieee80211_sta *>(entry.station);
+                break;
+            }
+        if (!peer) return false;
+    }
+    return RTWAwdl::submitLinuxData(hw, vif, peer, frame, length, frequency, channel, deadlineUs, awdlDataNowUs) ==
+        RTWAwdl::DataSubmission::Submitted;
 }
 
 bool rtw88LinuxAwdlSetReceiver(Rtw88LinuxContext *context,
@@ -532,12 +920,7 @@ bool rtw88LinuxAwdlSetReceiver(Rtw88LinuxContext *context,
 
 void rtw88LinuxAwdlRemoveInterface(Rtw88LinuxContext *context)
 {
-    if (!context) return;
-    if (context->awdlReceive) RTWAwdl::closeReceiver(*context->awdlReceive);
-    if (!context->awdlInterface.vif) return;
-    auto *hw = static_cast<ieee80211_hw *>(context->hardware);
-    WiphyGuard guard(hw);
-    RTWAwdl::removeLinuxInterface(hw, context->awdlInterface);
+    (void)rtw88LinuxAwdlQuiesce(context);
 }
 
 void rtw88LinuxPowerDown(Rtw88LinuxContext *context)
@@ -735,7 +1118,7 @@ bool rtw88LinuxTxAvailable(Rtw88LinuxContext *context)
 
 unsigned int rtw88LinuxTxAvailableSlots(Rtw88LinuxContext *context)
 {
-    return context && context->started ? rtw88_be_tx_avail() : 0;
+    return context && context->started && !context->awdlTxGate.isPaused() ? rtw88_be_tx_avail() : 0;
 }
 
 bool rtw88LinuxAmpduStart(Rtw88LinuxContext *context, uint8_t tid,

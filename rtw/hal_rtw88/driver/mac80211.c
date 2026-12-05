@@ -536,7 +536,8 @@ static int rtw_ops_sta_remove(struct ieee80211_hw *hw,
 	struct rtw_dev *rtwdev = hw->priv;
 
 	mutex_lock(&rtwdev->mutex);
-	rtw_fw_beacon_filter_config(rtwdev, false, vif);
+	if (vif->type == NL80211_IFTYPE_STATION)
+		rtw_fw_beacon_filter_config(rtwdev, false, vif);
 	rtw_sta_remove(rtwdev, sta, true);
 	mutex_unlock(&rtwdev->mutex);
 
